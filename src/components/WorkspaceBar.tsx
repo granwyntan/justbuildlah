@@ -9,7 +9,7 @@ const WORKSPACE_TABS: Array<{
   shortLabel: string;
   icon: typeof Box;
 }> = [
-  { id: 'map', label: 'SG Map (126)', shortLabel: 'SG Map', icon: MapPin },
+  { id: 'map', label: 'SG Map (146)', shortLabel: 'SG Map', icon: MapPin },
   { id: '3d', label: '3D Centre', shortLabel: '3D', icon: Box },
   { id: 'discover', label: 'Search & AI', shortLabel: 'Search', icon: Sparkles },
   { id: 'kiosk', label: 'Customer Kiosk', shortLabel: 'Kiosk', icon: Monitor },

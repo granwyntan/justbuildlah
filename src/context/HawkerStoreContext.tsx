@@ -13,6 +13,7 @@ import {
   AiRecommendationResult,
   CartItem,
   CrowdPreset,
+  HawkerContextState,
   HeatmapPoint,
   NotificationDispatchLog,
   NotificationSubscription,
@@ -26,6 +27,10 @@ import {
   TrialPaymentMethod,
   WorkspaceView,
 } from '../types/hawker';
+import {
+  computeThroughputWaitMinutes,
+  DEFAULT_HAWKER_CONTEXT,
+} from '../data/hawkerIntelligence';
 import {
   createSeedStallStates,
   formatCents,
@@ -63,6 +68,8 @@ interface HawkerStoreValue {
   setKioskFilterStallId: (stallId: string | 'all') => void;
   crowdPreset: CrowdPreset;
   applyCrowdPreset: (preset: CrowdPreset) => void;
+  hawkerContext: HawkerContextState;
+  updateHawkerContext: (patch: Partial<HawkerContextState>) => void;
   heatmapEnabled: boolean;
   setHeatmapEnabled: (enabled: boolean) => void;
   heatmap3DEnabled: boolean;
@@ -88,6 +95,7 @@ interface HawkerStoreValue {
   requestAiRecommendations: (params: {
     query: string;
     originId: string;
+    venueDistanceMeters?: number;
     maxWaitMinutes?: number;
     minRating?: number;
     dietary?: string;
@@ -169,6 +177,10 @@ export function HawkerStoreProvider({ children }: { children: ReactNode }) {
   const [activeStallId, setActiveStallId] = useState<string>('stall-01-10');
   const [kioskFilterStallId, setKioskFilterStallId] = useState<string | 'all'>('all');
   const [crowdPreset, setCrowdPreset] = useState<CrowdPreset>('lunch_rush');
+  const [hawkerContext, setHawkerContext] = useState<HawkerContextState>(DEFAULT_HAWKER_CONTEXT);
+  const updateHawkerContext = useCallback((patch: Partial<HawkerContextState>) => {
+    setHawkerContext((prev) => ({ ...prev, ...patch }));
+  }, []);
   const [heatmapEnabled, setHeatmapEnabled] = useState(true);
   const [heatmap3DEnabled, setHeatmap3DEnabled] = useState(true);
   const [connectedClients, setConnectedClients] = useState(1);
@@ -712,6 +724,7 @@ export function HawkerStoreProvider({ children }: { children: ReactNode }) {
     async (params: {
       query: string;
       originId: string;
+      venueDistanceMeters?: number;
       maxWaitMinutes?: number;
       minRating?: number;
       dietary?: string;
@@ -723,6 +736,7 @@ export function HawkerStoreProvider({ children }: { children: ReactNode }) {
           ...params,
           centreId: activeCentreIdRef.current,
           diningChoice: selectedDiningChoice,
+          hawkerContext,
         }),
       });
       const data = (await res.json()) as AiRecommendationResult & {
@@ -733,7 +747,7 @@ export function HawkerStoreProvider({ children }: { children: ReactNode }) {
       }
       return data;
     },
-    [selectedDiningChoice]
+    [hawkerContext, selectedDiningChoice]
   );
 
   const requestAiAnalytics = useCallback(async (): Promise<AiAnalyticsReport> => {
@@ -742,6 +756,7 @@ export function HawkerStoreProvider({ children }: { children: ReactNode }) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         centreId: activeCentreIdRef.current,
+        hawkerContext,
       }),
     });
     const data = (await res.json()) as AiAnalyticsReport & { error?: string };
@@ -749,17 +764,23 @@ export function HawkerStoreProvider({ children }: { children: ReactNode }) {
       throw new Error(data.error || 'AI analytics request failed');
     }
     return data;
-  }, []);
+  }, [hawkerContext]);
 
   const getStallQueueStats = useCallback(
     (stallId: string) => {
       const state = stallStates[stallId];
-      if (!state) return { activeCount: 0, readyCount: 0, estWaitMinutes: 2 };
+      if (!state) {
+        return {
+          activeCount: 0,
+          readyCount: 0,
+          estWaitMinutes: computeThroughputWaitMinutes(stallId, 0),
+        };
+      }
       const active = state.tickets.filter(
         (t) => t.prepStatus === 'queued' || t.prepStatus === 'preparing'
       );
       const ready = state.tickets.filter((t) => t.prepStatus === 'ready');
-      const estWaitMinutes = Math.max(2, active.length * 2 + 1);
+      const estWaitMinutes = computeThroughputWaitMinutes(stallId, active.length);
       return {
         activeCount: active.length,
         readyCount: ready.length,
@@ -843,6 +864,8 @@ export function HawkerStoreProvider({ children }: { children: ReactNode }) {
     setKioskFilterStallId,
     crowdPreset,
     applyCrowdPreset,
+    hawkerContext,
+    updateHawkerContext,
     heatmapEnabled,
     setHeatmapEnabled,
     heatmap3DEnabled,

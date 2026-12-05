@@ -954,7 +954,8 @@ export function getCentreStallCatalog(centreId: string): StallCatalogEntry[] {
   const uenPrefix = `T${(hashString(centre.id) % 89) + 10}`;
 
   return STALL_CATALOG.map((base, idx) => {
-    const customDish = centre.notableDishes?.[idx];
+    const verified = centre.verifiedStalls?.[idx];
+    const customDish = verified?.name ?? centre.notableDishes?.[idx];
     const stallName = customDish
       ? customDish
       : idx === 2
@@ -969,9 +970,14 @@ export function getCentreStallCatalog(centreId: string): StallCatalogEntry[] {
       ...base,
       stall: {
         ...base.stall,
+        unitCode: verified?.unitCode ?? base.stall.unitCode,
         name: stallName,
-        subLabel: `${centre.name} · ${base.stall.cuisineType}`,
-        tagline: `${centre.region} District · Prepared Fresh to Order`,
+        cuisineType: verified?.cuisine ?? base.stall.cuisineType,
+        rating: verified?.rating ?? base.stall.rating,
+        subLabel: `${centre.name} · ${verified?.cuisine ?? base.stall.cuisineType}`,
+        tagline: verified
+          ? `${verified.provenance} · ${centre.region} District`
+          : `${centre.region} District · Prepared Fresh to Order`,
       },
       defaultPayment: {
         ...base.defaultPayment,

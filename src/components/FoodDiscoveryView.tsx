@@ -1,16 +1,20 @@
 import { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRightLeft,
   BarChart3,
   Clock,
+  CloudRain,
   Compass,
   Footprints,
   Loader2,
+  LocateFixed,
   MapPin,
   Search,
   ShoppingBag,
   Sparkles,
   Star,
+  Sun,
   TrendingUp,
 } from 'lucide-react';
 import { useHawkerStore } from '../context/HawkerStoreContext';
@@ -20,6 +24,11 @@ import {
   SG_PAYMENT_RAILS,
 } from '../data/hawkerCatalog';
 import {
+  evaluateStallIntelligence,
+  MRT_ORIGIN_WAYPOINTS,
+} from '../data/hawkerIntelligence';
+import { SG_HAWKER_CENTRES } from '../data/sgHawkerCentres';
+import {
   computeWalkingDistanceMeters,
   MAXWELL_ORIGIN_WAYPOINTS,
 } from '../data/maxwellLayout';
@@ -27,7 +36,10 @@ import { TABLE_PLACEMENTS } from '../scene/models/furniture';
 import {
   AiAnalyticsReport,
   AiRecommendationResult,
+  DayOfWeek,
+  TimeOfDaySlot,
   TrialPaymentMethod,
+  VisitorProfile,
 } from '../types/hawker';
 import { QueueDots } from './QueueDots';
 
@@ -52,12 +64,32 @@ const QUICK_AI_PROMPTS = [
   'Crispy heritage snack and cold sugarcane or kopi',
 ];
 
+function estimateOutdoorDistanceMeters(
+  from: { latitude: number; longitude: number },
+  to: { lat: number; lng: number }
+): number {
+  const radians = (degrees: number) => (degrees * Math.PI) / 180;
+  const latitudeDelta = radians(to.lat - from.latitude);
+  const longitudeDelta = radians(to.lng - from.longitude);
+  const a =
+    Math.sin(latitudeDelta / 2) ** 2 +
+    Math.cos(radians(from.latitude)) *
+      Math.cos(radians(to.lat)) *
+      Math.sin(longitudeDelta / 2) ** 2;
+  const straightLineMeters =
+    6_371_000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(straightLineMeters * 1.3);
+}
+
 export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) {
   const {
     activeCentre,
+    selectHawkerCentre,
     centreCatalog,
     stallStates,
     crowdPreset,
+    hawkerContext,
+    updateHawkerContext,
     getStallQueueStats,
     setWorkspaceView,
     setKioskFilterStallId,
@@ -67,7 +99,13 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
   } = useHawkerStore();
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [originId, setOriginId] = useState<string>(MAXWELL_ORIGIN_WAYPOINTS[0].id);
+  const [originId, setOriginId] = useState<string>(hawkerContext.mrtOrigin);
+  const [userLocation, setUserLocation] = useState<{
+    latitude: number;
+    longitude: number;
+  } | null>(null);
+  const [locationMessage, setLocationMessage] = useState<string | null>(null);
+  const [locating, setLocating] = useState(false);
   const [sortMode, setSortMode] = useState<SortMode>('smart');
   const [dietaryFilter, setDietaryFilter] = useState<DietaryFilter>('All');
   const [maxWaitFilter, setMaxWaitFilter] = useState<number>(25);
@@ -85,56 +123,137 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
 
   const originOptions = useMemo(
     () => [
+      ...MRT_ORIGIN_WAYPOINTS.map((m) => ({
+        id: m.id,
+        label: m.label,
+        position: m.position,
+      })),
       ...MAXWELL_ORIGIN_WAYPOINTS.map((w) => ({
         id: w.id,
         label: w.label,
         position: w.position,
       })),
+      {
+        id: 'centre-entrance',
+        label: `${activeCentre.name} entrance`,
+        position: MAXWELL_ORIGIN_WAYPOINTS[0].position,
+      },
       ...TABLE_PLACEMENTS.map((t) => ({
         id: t.id,
         label: `${t.label} (${t.zone})`,
         position: t.position,
       })),
     ],
-    []
+    [activeCentre.name]
   );
 
   const currentOrigin = useMemo(
     () => originOptions.find((o) => o.id === originId) ?? originOptions[0],
-    [originId, originOptions]
+    [activeCentre.name, originId, originOptions]
   );
+
+  const venueDistanceMeters = useMemo(
+    () => (userLocation ? estimateOutdoorDistanceMeters(userLocation, activeCentre) : 0),
+    [activeCentre, userLocation]
+  );
+
+  const requestNearbySearch = () => {
+    if (!navigator.geolocation) {
+      setLocationMessage('Location access is not available in this browser.');
+      return;
+    }
+
+    setLocating(true);
+    setLocationMessage(null);
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        setLocating(false);
+        const location = {
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+        };
+        const inSingapore =
+          location.latitude >= 1.15 &&
+          location.latitude <= 1.48 &&
+          location.longitude >= 103.59 &&
+          location.longitude <= 104.1;
+        if (!inSingapore) {
+          setUserLocation(null);
+          setLocationMessage('Nearby search currently covers Singapore hawker centres.');
+          return;
+        }
+
+        const centres = SG_HAWKER_CENTRES.filter(
+          (centre) => centre.venueType === 'hawker_centre'
+        );
+        const nearestCentre = centres.reduce((nearest, centre) =>
+          estimateOutdoorDistanceMeters(location, centre) <
+          estimateOutdoorDistanceMeters(location, nearest)
+            ? centre
+            : nearest
+        );
+        setUserLocation(location);
+        selectHawkerCentre(nearestCentre.id);
+        setOriginId('centre-entrance');
+        setLocationMessage(`Nearest supported centre: ${nearestCentre.name}.`);
+      },
+      (error) => {
+        setLocating(false);
+        setLocationMessage(
+          error.code === error.PERMISSION_DENIED
+            ? 'Location permission was denied. You can still choose a centre manually.'
+            : 'Could not get your location. Please try again or choose a centre manually.'
+        );
+      },
+      { enableHighAccuracy: false, timeout: 10_000, maximumAge: 60_000 }
+    );
+  };
 
   const enrichedStalls = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const lookupStall = (id: string) => {
+      const found = centreCatalog.find((c) => c.stall.id === id);
+      if (!found) return null;
+      return {
+        id: found.stall.id,
+        unitCode: found.stall.unitCode,
+        name: found.stall.name,
+        activeQueueCount: getStallQueueStats(found.stall.id).activeCount,
+      };
+    };
 
     return centreCatalog
       .map((entry) => {
         const stats = getStallQueueStats(entry.stall.id);
+        const st = stallStates[entry.stall.id];
         const distanceMeters = computeWalkingDistanceMeters(
           currentOrigin.position,
           entry.stall.position
-        );
+        ) + venueDistanceMeters;
         const walkSeconds = Math.max(4, Math.round(distanceMeters / 1.15));
         const minPriceCents = entry.dishes.reduce(
           (min, d) => Math.min(min, d.priceCents),
           entry.dishes[0]?.priceCents ?? 400
         );
 
-        // Balanced smart score out of 100 combining Google rating, queue wait, and walk distance
-        const ratingScore = ((entry.stall.rating - 3.5) / 1.5) * 48;
-        const waitScore = Math.max(0, 1 - stats.estWaitMinutes / 22) * 34;
-        const distScore = Math.max(0, 1 - distanceMeters / 70) * 18;
-        const smartScore = Math.round(
-          Math.max(45, Math.min(99, ratingScore + waitScore + distScore))
-        );
+        const intel = evaluateStallIntelligence({
+          stallId: entry.stall.id,
+          rating: entry.stall.rating,
+          activeQueueCount: stats.activeCount,
+          distanceMeters,
+          context: hawkerContext,
+          hasSgqr: st ? st.paymentConfig.paynow : entry.defaultPayment.paynow,
+          lookupStall,
+        });
 
         return {
           entry,
           stats,
+          intel,
           distanceMeters,
           walkSeconds,
           minPriceCents,
-          smartScore,
+          smartScore: intel.smartScore,
         };
       })
       .filter(({ entry, stats }) => {
@@ -233,9 +352,12 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
     currentOrigin.position,
     dietaryFilter,
     getStallQueueStats,
+    hawkerContext,
     maxWaitFilter,
     searchQuery,
     sortMode,
+    stallStates,
+    venueDistanceMeters,
   ]);
 
   // Live Operational Telemetry for Crowd & Payment Analytics
@@ -293,6 +415,7 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
       const result = await requestAiRecommendations({
         query: promptToSend,
         originId: currentOrigin.id,
+        venueDistanceMeters,
         maxWaitMinutes: maxWaitFilter,
         dietary: dietaryFilter,
       });
@@ -342,14 +465,27 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
                 </span>
               </div>
               <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-stone-900">
-                Food Search, Google Maps Ratings & Gemini AI Concierge
+                Food Search, Ratings & Gemini AI Concierge
               </h1>
               <p className="mt-0.5 text-xs text-stone-600">
-                Rank stalls by Google Maps rating, live queue wait time, and real walking distance inside the 103-unit Maxwell layout.
+                Rank stalls by rating, live queue wait time, and estimated distance from you to a nearby Singapore hawker centre.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={requestNearbySearch}
+                disabled={locating}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+              >
+                {locating ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <LocateFixed className="h-3.5 w-3.5" />
+                )}
+                {userLocation ? 'Update my location' : 'Use my location'}
+              </button>
               <div className="flex items-center gap-1.5 rounded-lg border border-stone-300 bg-stone-50 px-2.5 py-1.5">
                 <Compass className="h-3.5 w-3.5 text-amber-700 shrink-0" />
                 <label htmlFor="origin-select" className="text-[11px] text-stone-500 whitespace-nowrap">
@@ -358,18 +494,33 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
                 <select
                   id="origin-select"
                   value={originId}
-                  onChange={(e) => setOriginId(e.target.value)}
+                  onChange={(e) => {
+                    setOriginId(e.target.value);
+                    if (MRT_ORIGIN_WAYPOINTS.some((m) => m.id === e.target.value)) {
+                      updateHawkerContext({ mrtOrigin: e.target.value });
+                    }
+                  }}
                   className="bg-transparent text-xs font-semibold text-stone-900 focus:outline-none max-w-[230px]"
                 >
-                  {originOptions.map((opt) => (
+                  {originOptions
+                    .filter((opt) => opt.id !== 'centre-entrance' || userLocation)
+                    .map((opt) => (
                     <option key={opt.id} value={opt.id}>
                       {opt.label}
                     </option>
-                  ))}
+                    ))}
                 </select>
               </div>
             </div>
           </div>
+
+          {locationMessage && (
+            <p aria-live="polite" className="text-xs text-stone-600">
+              {locationMessage}
+              {userLocation &&
+                ` · About ${(venueDistanceMeters / 1000).toFixed(1)} km to the centre`}
+            </p>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
             <div className="md:col-span-5 relative">
@@ -440,6 +591,105 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
               </select>
             </div>
           </div>
+
+          {/* 8-Factor Live Context Bar */}
+          <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-stone-200 text-xs">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-stone-500 mr-1">
+              8-Factor Context:
+            </span>
+            <select
+              aria-label="Day of week"
+              value={hawkerContext.dayOfWeek}
+              onChange={(e) =>
+                updateHawkerContext({ dayOfWeek: e.target.value as DayOfWeek })
+              }
+              className="rounded-lg border border-stone-300 bg-stone-50 px-2.5 py-1.5 text-xs font-semibold text-stone-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
+            >
+              {(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as DayOfWeek[]).map(
+                (day) => (
+                  <option key={day} value={day}>
+                    {day}
+                  </option>
+                )
+              )}
+            </select>
+
+            <select
+              aria-label="Time of day"
+              value={hawkerContext.timeOfDay}
+              onChange={(e) =>
+                updateHawkerContext({ timeOfDay: e.target.value as TimeOfDaySlot })
+              }
+              className="rounded-lg border border-stone-300 bg-stone-50 px-2.5 py-1.5 text-xs font-semibold text-stone-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
+            >
+              <option value="morning">Morning (9:30 AM)</option>
+              <option value="lunch">Peak Lunch (12:30 PM)</option>
+              <option value="afternoon">Afternoon (2:30 PM)</option>
+              <option value="dinner">Dinner (6:30 PM)</option>
+            </select>
+
+            <div className="inline-flex rounded-lg border border-stone-300 bg-stone-50 p-0.5">
+              <button
+                type="button"
+                onClick={() => updateHawkerContext({ weather: 'clear' })}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  hawkerContext.weather === 'clear'
+                    ? 'bg-amber-500 text-zinc-950'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                <Sun className="h-3 w-3" />
+                Clear
+              </button>
+              <button
+                type="button"
+                onClick={() => updateHawkerContext({ weather: 'rain' })}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  hawkerContext.weather === 'rain'
+                    ? 'bg-sky-600 text-white'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                <CloudRain className="h-3 w-3" />
+                Heavy Rain
+              </button>
+            </div>
+
+            <div className="inline-flex rounded-lg border border-stone-300 bg-stone-50 p-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  updateHawkerContext({ visitorMode: 'office_regular' as VisitorProfile })
+                }
+                className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  hawkerContext.visitorMode === 'office_regular'
+                    ? 'bg-stone-900 text-white'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                CBD Speed & Value
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  updateHawkerContext({ visitorMode: 'tourist' as VisitorProfile })
+                }
+                className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  hawkerContext.visitorMode === 'tourist'
+                    ? 'bg-stone-900 text-white'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                Culinary Exploration
+              </button>
+            </div>
+
+            {hawkerContext.weather === 'rain' && (
+              <span className="text-[11px] font-medium text-sky-800 ml-auto">
+                Rain Advisory: Check the selected centre’s nearest MRT and sheltered access
+              </span>
+            )}
+          </div>
         </section>
 
         {/* Main 2-Column Layout: Left Search Results (8 cols) + Right Gemini AI & Analytics Rail (4 cols) */}
@@ -452,7 +702,7 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
                 <strong className="font-mono-tabular text-stone-900">
                   {enrichedStalls.length}
                 </strong>{' '}
-                verified Maxwell stalls from {currentOrigin.label}
+                stalls at {activeCentre.name} from {userLocation ? 'your location' : currentOrigin.label}
               </span>
               <span className="font-mono-tabular text-[11px] text-stone-500">
                 Crowd Preset: {crowdPreset.replace('_', ' ')}
@@ -469,6 +719,7 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
                   ({
                     entry,
                     stats,
+                    intel,
                     distanceMeters,
                     walkSeconds,
                     minPriceCents,
@@ -476,7 +727,11 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
                   }) => (
                     <article
                       key={entry.stall.id}
-                      className="rounded-xl border border-stone-200 bg-white p-4 shadow-sm flex flex-col justify-between gap-3 hover:border-amber-400 transition-colors"
+                      className={`rounded-xl border bg-white p-4 shadow-sm flex flex-col justify-between gap-3 transition-colors ${
+                        intel.isClosedToday
+                          ? 'border-stone-200 opacity-75'
+                          : 'border-stone-200 hover:border-amber-400'
+                      }`}
                     >
                       <div className="space-y-2">
                         <div className="flex items-start justify-between gap-2">
@@ -521,19 +776,13 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
                         {/* Live Queue, Distance & Smart Match Row */}
                         <div className="grid grid-cols-3 gap-2 rounded-lg border border-stone-200/80 bg-stone-50 px-2.5 py-2 text-[11px]">
                           <div>
-                            <div className="text-[10px] text-stone-500">Queue Wait</div>
+                            <div className="text-[10px] text-stone-500">Throughput Wait</div>
                             <div className="mt-0.5 flex items-center gap-1 font-mono-tabular font-bold text-stone-900">
                               <Clock className="h-3 w-3 text-amber-600" />
-                              ~{stats.estWaitMinutes}m
+                              ~{intel.estWaitMinutes}m
                             </div>
-                            <div className="mt-0.5">
-                              <QueueDots
-                                count={stats.activeCount}
-                                maxDots={6}
-                                size="xs"
-                                showLabel={false}
-                                tone="light"
-                              />
+                            <div className="text-[10px] text-stone-600 truncate">
+                              {intel.prepStyleLabel}
                             </div>
                           </div>
 
@@ -549,15 +798,55 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
                           </div>
 
                           <div className="text-right">
-                            <div className="text-[10px] text-stone-500">Match Score</div>
+                            <div className="text-[10px] text-stone-500">8-Factor Score</div>
                             <div className="mt-0.5 font-mono-tabular text-sm font-bold text-emerald-700">
                               {smartScore}%
                             </div>
                             <div className="font-mono-tabular text-[10px] text-stone-500">
-                              {entry.stall.dietaryTags[0]}
+                              SFA Grade {intel.profile.sfaHygieneGrade}
                             </div>
                           </div>
                         </div>
+
+                        {/* Unboxed Smart Advisory Metadata Row */}
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-stone-600 border-t border-stone-100 pt-2">
+                          <span
+                            className={`font-semibold ${
+                              intel.isClosedToday
+                                ? 'text-red-600'
+                                : intel.earlySellOutRisk === 'high'
+                                  ? 'text-amber-700'
+                                  : 'text-emerald-700'
+                            }`}
+                          >
+                            {intel.availabilityLabel}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{intel.paymentAdvisory}</span>
+                        </div>
+                        <div className="text-[11px] text-stone-500 truncate">
+                          Display: {intel.profile.displayCue}
+                        </div>
+
+                        {intel.nextDoorSwap && (
+                          <div className="flex items-center justify-between gap-2 border-t border-amber-200/70 pt-2 text-[11px]">
+                            <span className="text-amber-900 min-w-0 truncate">
+                              <strong className="font-semibold">Next-Door Swap:</strong>{' '}
+                              {intel.nextDoorSwap.unitCode} {intel.nextDoorSwap.stallName}
+                              {intel.nextDoorSwap.savedMinutes > 0
+                                ? ` (saves ~${intel.nextDoorSwap.savedMinutes}m)`
+                                : ` (~${intel.nextDoorSwap.estWaitMinutes}m)`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onFocusStallIn3D(intel.nextDoorSwap!.stallId)}
+                              className="inline-flex items-center gap-1 font-semibold text-amber-700 hover:text-amber-900 shrink-0 cursor-pointer"
+                            >
+                              <ArrowRightLeft className="h-3 w-3" />
+                              Jump
+                            </button>
+                          </div>
+                        )}
 
                         <p className="text-xs leading-relaxed text-stone-600">
                           {entry.stall.reviewSummary}
@@ -617,12 +906,12 @@ export function FoodDiscoveryView({ onFocusStallIn3D }: FoodDiscoveryViewProps) 
                   </h2>
                 </div>
                 <span className="font-mono-tabular text-[10px] font-medium text-stone-500">
-                  gemini-4-hydrogen
+                  {aiResult?.model ?? 'Gemini API'}
                 </span>
               </div>
 
               <p className="text-xs text-stone-600 leading-relaxed">
-                Describe what you feel like eating. Gemini weighs real-time stall queue times, walking distance from <strong>{currentOrigin.label}</strong>, and Google Maps reviews.
+                Describe what you feel like eating. Gemini weighs live queue estimates, catalogue ratings, and walking distance from <strong>{userLocation ? 'your location' : currentOrigin.label}</strong>.
               </p>
 
               <div className="space-y-2">

@@ -23,12 +23,14 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  SG_COFFEESHOP_COUNT,
+  SG_HAWKER_CENTRE_COUNT,
   SG_HAWKER_CENTRES,
   SG_HAWKER_REGIONS,
 } from '../data/sgHawkerCentres';
 import { estimateCentreQueueTotal } from '../data/hawkerCatalog';
 import { useHawkerStore } from '../context/HawkerStoreContext';
-import { HawkerRegion, SgHawkerCentre } from '../types/hawker';
+import { HawkerRegion, SgHawkerCentre, VenueType } from '../types/hawker';
 import { QueueDots } from './QueueDots';
 
 const GOOGLE_MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
@@ -125,6 +127,7 @@ export function SgHawkerMapView() {
     setWorkspaceView,
   } = useHawkerStore();
 
+  const [venueTypeFilter, setVenueTypeFilter] = useState<'all' | VenueType>('all');
   const [regionFilter, setRegionFilter] = useState<'All' | HawkerRegion>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [mapTheme, setMapTheme] = useState<SgMapTheme>('dark');
@@ -141,16 +144,26 @@ export function SgHawkerMapView() {
   const filteredCentres = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return SG_HAWKER_CENTRES.filter((c) => {
+      if (venueTypeFilter !== 'all' && c.venueType !== venueTypeFilter) return false;
       if (regionFilter !== 'All' && c.region !== regionFilter) return false;
       if (!q) return true;
       return (
         c.name.toLowerCase().includes(q) ||
         c.region.toLowerCase().includes(q) ||
         (c.address?.toLowerCase().includes(q) ?? false) ||
-        (c.notableDishes?.some((d) => d.toLowerCase().includes(q)) ?? false)
+        (c.postalCode?.toLowerCase().includes(q) ?? false) ||
+        (c.nearestMrt?.station.toLowerCase().includes(q) ?? false) ||
+        (c.notableDishes?.some((d) => d.toLowerCase().includes(q)) ?? false) ||
+        (c.verifiedStalls?.some(
+          (s) =>
+            s.name.toLowerCase().includes(q) ||
+            s.unitCode.toLowerCase().includes(q) ||
+            s.cuisine.toLowerCase().includes(q)
+        ) ??
+          false)
       );
     });
-  }, [regionFilter, searchQuery]);
+  }, [regionFilter, searchQuery, venueTypeFilter]);
 
   const filteredIdSet = useMemo(
     () => new Set(filteredCentres.map((c) => c.id)),
@@ -201,10 +214,10 @@ export function SgHawkerMapView() {
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="font-display text-base font-bold text-stone-50">
-                Singapore Hawker Directory
+                Singapore Venue Directory
               </h2>
               <p className="text-[11px] text-stone-400 font-mono-tabular">
-                {SG_HAWKER_CENTRES.length} Official Centres · Real-Time Queue Telemetry
+                {SG_HAWKER_CENTRE_COUNT} Hawker Centres · {SG_COFFEESHOP_COUNT} Coffeeshops
               </p>
             </div>
             <button
@@ -221,13 +234,50 @@ export function SgHawkerMapView() {
             </button>
           </div>
 
+          {/* Venue Type Tabs (All / Hawker Centres / Coffeeshops) */}
+          <div className="grid grid-cols-3 gap-1 rounded-lg bg-zinc-900 p-0.5 border border-white/10">
+            <button
+              type="button"
+              onClick={() => setVenueTypeFilter('all')}
+              className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                venueTypeFilter === 'all'
+                  ? 'bg-amber-500 text-zinc-950 font-semibold'
+                  : 'text-stone-300 hover:text-white'
+              }`}
+            >
+              All ({SG_HAWKER_CENTRES.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setVenueTypeFilter('hawker_centre')}
+              className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                venueTypeFilter === 'hawker_centre'
+                  ? 'bg-amber-500 text-zinc-950 font-semibold'
+                  : 'text-stone-300 hover:text-white'
+              }`}
+            >
+              Hawkers ({SG_HAWKER_CENTRE_COUNT})
+            </button>
+            <button
+              type="button"
+              onClick={() => setVenueTypeFilter('coffeeshop')}
+              className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                venueTypeFilter === 'coffeeshop'
+                  ? 'bg-amber-500 text-zinc-950 font-semibold'
+                  : 'text-stone-300 hover:text-white'
+              }`}
+            >
+              Coffeeshops ({SG_COFFEESHOP_COUNT})
+            </button>
+          </div>
+
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-stone-400" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search centre, street, or stall (e.g. Tian Tian)..."
+              placeholder="Search venue, postal code, MRT, or stall (#01-10)..."
               className="w-full rounded-lg border border-white/12 bg-zinc-900 pl-8 pr-3 py-1.5 text-xs text-stone-100 placeholder:text-stone-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
             />
           </div>
@@ -294,10 +344,20 @@ export function SgHawkerMapView() {
                       <div className="text-xs font-semibold text-stone-100 truncate">
                         {centre.name}
                       </div>
-                      <div className="flex items-center gap-1.5 text-[11px] text-stone-400 mt-0.5">
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-stone-400 mt-0.5">
+                        <span className={centre.venueType === 'coffeeshop' ? 'text-sky-300 font-medium' : 'text-amber-300 font-medium'}>
+                          {centre.venueType === 'coffeeshop' ? 'Coffeeshop' : 'Hawker'}
+                        </span>
+                        <span aria-hidden="true">·</span>
                         <span style={{ color: centre.themeColor }}>{centre.region}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono-tabular">{centre.stallCount} stalls</span>
+                        {centre.postalCode && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-tabular text-stone-400">S{centre.postalCode}</span>
+                          </>
+                        )}
                         {isActiveIn3D && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -552,19 +612,53 @@ export function SgHawkerMapView() {
               {focusedCentre.address && (
                 <div className="mt-0.5 text-xs text-stone-300">
                   {focusedCentre.address}
+                  {focusedCentre.postalCode && !focusedCentre.address.includes(focusedCentre.postalCode)
+                    ? ` · S${focusedCentre.postalCode}`
+                    : ''}
                 </div>
               )}
-              {focusedCentre.notableDishes && focusedCentre.notableDishes.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap gap-1">
-                  {focusedCentre.notableDishes.slice(0, 3).map((dish) => (
-                    <span
-                      key={dish}
-                      className="rounded-md border border-white/10 bg-zinc-900 px-2 py-0.5 text-[10px] text-amber-200"
+              {focusedCentre.nearestMrt && (
+                <div className="mt-1 text-[11px] text-stone-400">
+                  <span className="font-medium text-stone-200">
+                    {focusedCentre.nearestMrt.station} ({focusedCentre.nearestMrt.code}) {focusedCentre.nearestMrt.exit}
+                  </span>
+                  <span aria-hidden="true"> · </span>
+                  <span className="font-mono-tabular">{focusedCentre.nearestMrt.walkMinutes}m walk</span>
+                  <span aria-hidden="true"> · </span>
+                  <span className={focusedCentre.nearestMrt.sheltered ? 'text-emerald-400 font-medium' : 'text-amber-300'}>
+                    {focusedCentre.nearestMrt.sheltered ? 'Sheltered' : 'Partial Shelter'}
+                  </span>
+                </div>
+              )}
+              {focusedCentre.verifiedStalls && focusedCentre.verifiedStalls.length > 0 ? (
+                <div className="mt-2 pt-2 border-t border-white/10 space-y-1 max-h-28 overflow-y-auto pr-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-stone-400">
+                    Verified Grouped Stall Roster ({focusedCentre.verifiedStalls.length})
+                  </div>
+                  {focusedCentre.verifiedStalls.map((st) => (
+                    <div
+                      key={`${st.unitCode}-${st.name}`}
+                      className="flex items-center justify-between gap-2 text-[11px] py-0.5 border-b border-white/5 last:border-b-0"
                     >
-                      {dish}
-                    </span>
+                      <div className="min-w-0 truncate text-stone-200">
+                        <span className="font-mono-tabular font-semibold text-amber-300 mr-1.5">
+                          {st.unitCode}
+                        </span>
+                        <span>{st.name}</span>
+                      </div>
+                      <span className="text-[10px] text-stone-400 shrink-0">
+                        {st.provenance}
+                      </span>
+                    </div>
                   ))}
                 </div>
+              ) : (
+                focusedCentre.notableDishes &&
+                focusedCentre.notableDishes.length > 0 && (
+                  <div className="mt-1.5 text-[11px] text-amber-200/90">
+                    Notable: {focusedCentre.notableDishes.slice(0, 3).join(' · ')}
+                  </div>
+                )
               )}
             </div>
           </div>

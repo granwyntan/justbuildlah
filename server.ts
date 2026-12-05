@@ -21,10 +21,17 @@ import {
   SG_HAWKER_CENTRES,
 } from './src/data/sgHawkerCentres.ts';
 import { TABLE_PLACEMENTS } from './src/scene/models/furniture.ts';
+import {
+  computeThroughputWaitMinutes,
+  DEFAULT_HAWKER_CONTEXT,
+  evaluateStallIntelligence,
+  MRT_ORIGIN_WAYPOINTS,
+} from './src/data/hawkerIntelligence.ts';
 import type {
   AiAnalyticsReport,
   AiRecommendationResult,
   CrowdPreset,
+  HawkerContextState,
   NotificationDispatchLog,
   NotificationSubscription,
   OrderLineItem,
@@ -41,6 +48,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
 
 // Authoritative server-side multi-centre state
 let activeCentreId: string = DEFAULT_HAWKER_CENTRE_ID;
@@ -60,7 +68,11 @@ let notificationLogs: NotificationDispatchLog[] = [];
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  if (
+    !apiKey ||
+    apiKey === 'MY_GEMINI_API_KEY' ||
+    apiKey === 'YOUR_GEMINI_API_KEY'
+  ) {
     return null;
   }
   return new GoogleGenAI({
@@ -256,6 +268,10 @@ type InboundAction =
 
 const app = express();
 app.use(express.json());
+
+app.get('/api/health', (_req, res) => {
+  res.status(200).json({ status: 'ok' });
+});
 
 const httpServer = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
@@ -652,11 +668,13 @@ app.post('/api/notifications/subscribe', (req, res) => {
   });
 });
 
-// Resolve origin world coordinate from entrance/kiosk/table selection
+// Resolve origin world coordinate from MRT/entrance/kiosk/table selection
 function resolveOriginPosition(originId?: string): {
   label: string;
   position: [number, number, number];
 } {
+  const mrt = MRT_ORIGIN_WAYPOINTS.find((m) => m.id === originId);
+  if (mrt) return { label: mrt.label, position: mrt.position };
   const wp = MAXWELL_ORIGIN_WAYPOINTS.find((w) => w.id === originId);
   if (wp) return { label: wp.label, position: wp.position };
   const table = TABLE_PLACEMENTS.find(
@@ -664,8 +682,8 @@ function resolveOriginPosition(originId?: string): {
   );
   if (table) return { label: table.label, position: table.position };
   return {
-    label: MAXWELL_ORIGIN_WAYPOINTS[0].label,
-    position: MAXWELL_ORIGIN_WAYPOINTS[0].position,
+    label: MRT_ORIGIN_WAYPOINTS[0].label,
+    position: MRT_ORIGIN_WAYPOINTS[0].position,
   };
 }
 
@@ -684,10 +702,17 @@ app.post('/api/ai/recommend', async (req, res) => {
     query?: unknown;
     centreId?: unknown;
     originId?: unknown;
+    venueDistanceMeters?: unknown;
     diningChoice?: unknown;
     maxWaitMinutes?: unknown;
     minRating?: unknown;
     dietary?: unknown;
+    hawkerContext?: Partial<HawkerContextState>;
+  };
+
+  const context: HawkerContextState = {
+    ...DEFAULT_HAWKER_CONTEXT,
+    ...(body.hawkerContext ?? {}),
   };
 
   const query =
@@ -701,6 +726,11 @@ app.post('/api/ai/recommend', async (req, res) => {
   const origin = resolveOriginPosition(
     typeof body.originId === 'string' ? body.originId : undefined
   );
+  const venueDistanceMeters =
+    typeof body.venueDistanceMeters === 'number' &&
+    Number.isFinite(body.venueDistanceMeters)
+      ? Math.max(0, Math.min(100_000, Math.round(body.venueDistanceMeters)))
+      : 0;
   const maxWaitMinutes =
     typeof body.maxWaitMinutes === 'number' && Number.isFinite(body.maxWaitMinutes)
       ? Math.max(2, Math.min(60, body.maxWaitMinutes))
@@ -718,18 +748,44 @@ app.post('/api/ai/recommend', async (req, res) => {
   const catalog = getCentreStallCatalog(targetCentreId);
   const states = ensureCentreStates(targetCentreId);
 
+  const activeCountsById = new Map<string, number>();
+  for (const entry of catalog) {
+    const st = states[entry.stall.id];
+    activeCountsById.set(
+      entry.stall.id,
+      st
+        ? st.tickets.filter(
+            (t) => t.prepStatus === 'queued' || t.prepStatus === 'preparing'
+          ).length
+        : 0
+    );
+  }
+
   const liveStallContext = catalog.map((entry) => {
     const st = states[entry.stall.id];
-    const activeCount = st
-      ? st.tickets.filter(
-          (t) => t.prepStatus === 'queued' || t.prepStatus === 'preparing'
-        ).length
-      : 0;
-    const estWaitMinutes = Math.max(2, activeCount * 2 + 1);
+    const activeCount = activeCountsById.get(entry.stall.id) ?? 0;
     const distanceMeters = computeWalkingDistanceMeters(
       origin.position,
       entry.stall.position
-    );
+    ) + venueDistanceMeters;
+    const intel = evaluateStallIntelligence({
+      stallId: entry.stall.id,
+      rating: entry.stall.rating,
+      activeQueueCount: activeCount,
+      distanceMeters,
+      context,
+      hasSgqr: st ? st.paymentConfig.paynow : entry.defaultPayment.paynow,
+      lookupStall: (id) => {
+        const found = catalog.find((c) => c.stall.id === id);
+        if (!found) return null;
+        return {
+          id: found.stall.id,
+          unitCode: found.stall.unitCode,
+          name: found.stall.name,
+          activeQueueCount: activeCountsById.get(found.stall.id) ?? 0,
+        };
+      },
+    });
     return {
       stallId: entry.stall.id,
       unitCode: entry.stall.unitCode,
@@ -740,7 +796,15 @@ app.post('/api/ai/recommend', async (req, res) => {
       accolades: entry.stall.accolades,
       dietaryTags: entry.stall.dietaryTags,
       activeQueueCount: activeCount,
-      estWaitMinutes,
+      estWaitMinutes: intel.estWaitMinutes,
+      prepStyle: intel.prepStyleLabel,
+      isClosedToday: intel.isClosedToday,
+      availability: intel.availabilityLabel,
+      earlySellOutRisk: intel.earlySellOutRisk,
+      sfaHygieneGrade: intel.profile.sfaHygieneGrade,
+      paymentAdvisory: intel.paymentAdvisory,
+      nextDoorSwap: intel.nextDoorSwap,
+      smartScore: intel.smartScore,
       distanceMeters,
       dishes: entry.dishes.map((d) => ({
         name: d.name,
@@ -752,14 +816,17 @@ app.post('/api/ai/recommend', async (req, res) => {
   });
 
   const prompt = [
-    `You are an expert Singapore hawker food concierge for ${centre.name} (${centre.region}).`,
-    `Diner origin inside hall: ${origin.label}. Dining mode: ${typeof body.diningChoice === 'string' ? body.diningChoice : 'takeaway'}.`,
+    `You are an expert Singapore hawker food concierge for ${centre.name} (${centre.region}, ${centre.venueType}).`,
+    `Active 8-Factor Context: Day=${context.dayOfWeek}, Time=${context.timeOfDay}, Weather=${context.weather}, DinerProfile=${context.visitorMode}, Origin=${origin.label}.`,
+    venueDistanceMeters > 0
+      ? `The diner is approximately ${venueDistanceMeters} m from this hawker centre. Add that trip estimate to the in-centre walking distance.`
+      : '',
     `Diner craving / request: "${query}"`,
     maxWaitMinutes ? `Maximum acceptable queue wait: ${maxWaitMinutes} minutes.` : '',
     minRating ? `Minimum Google rating requested: ${minRating} stars.` : '',
     dietary ? `Dietary/style filter: ${dietary}.` : '',
-    `Evaluate the real-time stall snapshot below (Google Maps rating, reviewCount, live queue wait time in minutes, walking distance in meters, and non-sold-out dishes).`,
-    `Pick the top 4 best-matching stalls and dishes. Explain trade-offs honestly (e.g. if a Michelin stall has a 19-min queue, either explain why it is still worth it or suggest the closest fast-moving high-rated alternative like Ah Tai #01-07).`,
+    `Evaluate the real-time 8-factor stall snapshot below (throughput-weighted wait minutes, prep style, closedDays, early sell-out risk, SFA hygiene grade, small-note cash vs SGQR readiness, next-door swaps, walking meters, and Google rating).`,
+    `Never recommend a stall that is closed today (${context.dayOfWeek}). If the user asks for a closed or slow cooked-to-order stall, explicitly recommend its open next-door alternative and cite minutes saved. Mention rain shelter or fan-cooled seating when relevant.`,
     `Return JSON strictly matching the schema using ONLY stallIds present in the provided data.`,
     `LIVE STALL DATA:\n${JSON.stringify(liveStallContext)}`,
   ]
@@ -768,7 +835,7 @@ app.post('/api/ai/recommend', async (req, res) => {
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model: GEMINI_MODEL,
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -840,7 +907,7 @@ app.post('/api/ai/recommend', async (req, res) => {
     const payload: AiRecommendationResult = {
       summary: parsed.summary,
       recommendations: hydrated,
-      model: 'gemini-4-hydrogen',
+      model: GEMINI_MODEL,
       generatedAt: Date.now(),
     };
 
@@ -862,7 +929,14 @@ app.post('/api/ai/analytics', async (req, res) => {
     return;
   }
 
-  const body = (req.body ?? {}) as { centreId?: unknown };
+  const body = (req.body ?? {}) as {
+    centreId?: unknown;
+    hawkerContext?: Partial<HawkerContextState>;
+  };
+  const context: HawkerContextState = {
+    ...DEFAULT_HAWKER_CONTEXT,
+    ...(body.hawkerContext ?? {}),
+  };
   const targetCentreId =
     typeof body.centreId === 'string' && body.centreId.trim()
       ? body.centreId.trim()
@@ -910,19 +984,19 @@ app.post('/api/ai/analytics', async (req, res) => {
       rating: entry.stall.rating,
       activeQueue: active,
       readyForPickup: ready,
-      estWaitMinutes: Math.max(2, active * 2 + 1),
+      estWaitMinutes: computeThroughputWaitMinutes(entry.stall.id, active),
     };
   });
 
   const sortedByQueue = [...metrics].sort((a, b) => b.activeQueue - a.activeQueue);
   const quietHighRated = [...metrics]
-    .filter((m) => m.rating >= 4.2 && m.estWaitMinutes <= 5)
+    .filter((m) => m.rating >= 4.2 && m.estWaitMinutes <= 6)
     .sort((a, b) => b.rating - a.rating)
     .slice(0, 5);
 
   const prompt = [
-    `You are an AI operations & crowd analytics advisor for ${centre.name} (Singapore, crowd preset: ${crowdPreset}).`,
-    `Analyze the live queue distribution across West Wing (${westActive} active tickets) vs East Wing (${eastActive} active tickets), top bottleneck stalls, quiet high-rated gems, and Singapore payment mix (${JSON.stringify(paymentCounts)} across ${totalTickets} tickets).`,
+    `You are an AI operations & crowd analytics advisor for ${centre.name} (Singapore, crowd preset: ${crowdPreset}, context: ${context.dayOfWeek} ${context.timeOfDay}, weather: ${context.weather}, diner profile: ${context.visitorMode}).`,
+    `Analyze the live queue distribution across West Wing (${westActive} active tickets) vs East Wing (${eastActive} active tickets), throughput-weighted bottleneck stalls, quiet high-rated gems, and Singapore payment mix (${JSON.stringify(paymentCounts)} across ${totalTickets} tickets).`,
     `Return structured operational insights for the Hawker Centre Manager and diners.`,
     `TOP BUSIEST STALLS:\n${JSON.stringify(sortedByQueue.slice(0, 6))}`,
     `QUIET HIGH-RATED ALTERNATIVES:\n${JSON.stringify(quietHighRated)}`,
@@ -930,7 +1004,7 @@ app.post('/api/ai/analytics', async (req, res) => {
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model: GEMINI_MODEL,
       contents: prompt,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
@@ -1009,7 +1083,7 @@ app.post('/api/ai/analytics', async (req, res) => {
 
     const report: AiAnalyticsReport = {
       ...parsed,
-      model: 'gemini-4-hydrogen',
+      model: GEMINI_MODEL,
       generatedAt: Date.now(),
     };
 

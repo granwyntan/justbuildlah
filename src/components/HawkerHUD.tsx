@@ -42,6 +42,11 @@ import {
   WorkspaceView,
 } from '../types/hawker';
 import { formatCents } from '../data/hawkerCatalog';
+import {
+  computeTableVentilation,
+  getStallIntelligenceProfile,
+  PREP_STYLE_META,
+} from '../data/hawkerIntelligence';
 import { TABLE_PLACEMENTS } from '../scene/models/furniture';
 import { useHawkerStore } from '../context/HawkerStoreContext';
 import { HawkerMinimap } from './HawkerMinimap';
@@ -125,6 +130,7 @@ export function HawkerHUD({
   const {
     activeCentre,
     centreCatalog,
+    hawkerContext,
     selectedDiningChoice,
     setSelectedDiningChoice,
     setWorkspaceView,
@@ -187,6 +193,36 @@ export function HawkerHUD({
     isSelectedActiveStall && selectedElement
       ? getStallQueueStats(selectedElement.id)
       : null;
+
+  const selectedStallProfile =
+    isSelectedActiveStall && selectedElement
+      ? getStallIntelligenceProfile(selectedElement.id)
+      : null;
+
+  const selectedTableVentilation = useMemo(() => {
+    if (selectedElement?.category !== 'table') return null;
+    const placement = TABLE_PLACEMENTS.find((t) => t.id === selectedElement.id);
+    if (!placement) return null;
+    return computeTableVentilation(placement.id, placement.position, hawkerContext);
+  }, [hawkerContext, selectedElement]);
+
+  const tableVentilationMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeTableVentilation>>();
+    for (const t of TABLE_PLACEMENTS) {
+      map.set(t.id, computeTableVentilation(t.id, t.position, hawkerContext));
+    }
+    return map;
+  }, [hawkerContext]);
+
+  const coolestOpenTable = useMemo(() => {
+    const openTables = TABLE_PLACEMENTS.filter((t) => !t.hasMealTray && !t.isChoped);
+    const candidates = openTables.length > 0 ? openTables : TABLE_PLACEMENTS;
+    return [...candidates].sort((a, b) => {
+      const va = tableVentilationMap.get(a.id)?.comfortScore ?? 0;
+      const vb = tableVentilationMap.get(b.id)?.comfortScore ?? 0;
+      return vb - va;
+    })[0];
+  }, [tableVentilationMap]);
 
   const ownerStallStats = getStallQueueStats(ownerStallId);
 
@@ -479,6 +515,34 @@ export function HawkerHUD({
                         </span>
                       </>
                     )}
+                    {selectedStallProfile && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular text-emerald-300 font-semibold">
+                          SFA {selectedStallProfile.sfaHygieneGrade}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-stone-300">
+                          {PREP_STYLE_META[selectedStallProfile.prepStyle].shortLabel}
+                        </span>
+                      </>
+                    )}
+                    {selectedTableVentilation && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={
+                            selectedTableVentilation.zoneType === 'under_fan'
+                              ? 'text-sky-300 font-semibold'
+                              : selectedTableVentilation.zoneType === 'outer_edge'
+                                ? 'text-emerald-300 font-semibold'
+                                : 'text-amber-300 font-medium'
+                          }
+                        >
+                          {selectedTableVentilation.label} ({selectedTableVentilation.nearestFanDistMeters}m to Fan #{selectedTableVentilation.nearestFanIndex})
+                        </span>
+                      </>
+                    )}
                   </div>
                   <h2 className="mt-1 font-display text-lg font-semibold text-stone-50 truncate">
                     {selectedCatalogEntry?.stall.name ?? selectedElement.name}
@@ -586,6 +650,11 @@ export function HawkerHUD({
               <p className="mt-2.5 text-xs leading-relaxed text-stone-300">
                 {selectedElement.description}
               </p>
+              {selectedTableVentilation?.chopeTip && (
+                <p className="mt-1.5 text-[11px] text-amber-300 font-medium">
+                  Chope Tip: {selectedTableVentilation.chopeTip}
+                </p>
+              )}
 
               <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2 pt-3 border-t border-white/10">
                 {selectedElement.specs.map((spec) => (
@@ -805,6 +874,20 @@ export function HawkerHUD({
                       >
                         Takeaway
                       </button>
+                      {coolestOpenTable && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const code = coolestOpenTable.label.replace('Table ', '');
+                            setSelectedDiningChoice(code);
+                            onSelectPerspective('diner', ownerStallId, code);
+                          }}
+                          className="rounded-lg border border-sky-400/50 bg-sky-500/20 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/30 transition-colors cursor-pointer whitespace-nowrap"
+                          title="Jump to coolest open seat under 4.2m HVLS ceiling fan"
+                        >
+                          Sit Under Fan ({coolestOpenTable.label.replace('Table ', '')})
+                        </button>
+                      )}
                       <select
                         value={
                           selectedDiningChoice === 'takeaway'
@@ -828,13 +911,19 @@ export function HawkerHUD({
                             : t.hasMealTray
                               ? 'Dining'
                               : 'Open';
+                          const vent = tableVentilationMap.get(t.id);
                           return (
                             <option key={t.id} value={code}>
-                              {t.label} ({seats}p · {status})
+                              {t.label} ({seats}p · {status} · {vent?.label ?? 'Interior'})
                             </option>
                           );
                         })}
                       </select>
+                      {hawkerContext.timeOfDay === 'lunch' && (
+                        <span className="text-[11px] text-amber-300 hidden xl:inline">
+                          Peak lunch: tissue-packet chope before queuing
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>

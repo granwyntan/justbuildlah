@@ -30,14 +30,88 @@ export type HawkerRegion =
   | 'North-East'
   | 'West';
 
+export type VenueType = 'hawker_centre' | 'coffeeshop';
+
+export type DayOfWeek = 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat' | 'Sun';
+
+export type TimeOfDaySlot = 'morning' | 'lunch' | 'afternoon' | 'dinner';
+
+export type WeatherCondition = 'clear' | 'rain';
+
+export type VisitorProfile = 'office_regular' | 'tourist';
+
+export type PrepStyle =
+  | 'assembly_line'
+  | 'grab_and_go'
+  | 'cooked_to_order'
+  | 'wok_batch';
+
+export interface NearestMrtInfo {
+  station: string;
+  code: string;
+  exit: string;
+  walkMinutes: number;
+  sheltered: boolean;
+  shelterNote: string;
+}
+
+export interface VerifiedVenueStall {
+  unitCode: string;
+  name: string;
+  cuisine: string;
+  provenance: 'Scribd Directory' | 'Eatbook' | 'Seth Lui' | 'Tripadvisor' | 'NEA/SFA';
+  rating?: number;
+  closedDays?: DayOfWeek[];
+  earlySellOutTime?: string;
+  sfaGrade?: 'A' | 'B';
+}
+
+export interface HawkerContextState {
+  dayOfWeek: DayOfWeek;
+  timeOfDay: TimeOfDaySlot;
+  weather: WeatherCondition;
+  visitorMode: VisitorProfile;
+  mrtOrigin: string;
+}
+
+export interface StallIntelligenceProfile {
+  prepStyle: PrepStyle;
+  minutesPerOrder: number;
+  nextDoorAlternativeId?: string;
+  nextDoorRationale?: string;
+  operatingHours: string;
+  closedDays: DayOfWeek[];
+  earlySellOutTime?: string;
+  prefersSmallCashNotes: boolean;
+  sfaHygieneGrade: 'A' | 'B';
+  displayCue: string;
+  reviewSources: string[];
+}
+
+export type TableVentilationZone = 'under_fan' | 'outer_edge' | 'interior';
+
+export interface TableVentilationProfile {
+  tableId: string;
+  zoneType: TableVentilationZone;
+  label: string;
+  nearestFanIndex: number;
+  nearestFanDistMeters: number;
+  comfortScore: number;
+  chopeTip?: string;
+}
+
 export interface SgHawkerCentre {
   id: string;
   name: string;
+  venueType: VenueType;
   region: HawkerRegion;
   lat: number;
   lng: number;
   address?: string;
+  postalCode?: string;
+  nearestMrt?: NearestMrtInfo;
   notableDishes?: string[];
+  verifiedStalls?: VerifiedVenueStall[];
   stallCount: number;
   themeColor: string;
 }
