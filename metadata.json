@@ -1,0 +1,8 @@
+{
+  "name": "Tiong Terrace Hawker Centre",
+  "description": "Interactive 3D hawker centre scene with pan, zoom, and selectable hawker stalls, dining tables, chairs, and tray return stations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
